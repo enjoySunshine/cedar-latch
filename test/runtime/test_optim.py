@@ -2,7 +2,7 @@ import numpy as np
 import torch
 import unittest
 from tinygrad import Tensor, Device, dtypes
-from tinygrad.nn.optim import Adam, SGD, AdamW, Muon, LAMB
+from tinygrad.nn.optim import Adam, SGD, AdamW, Muon, LAMB, clip_grad_norm
 from tinygrad.helpers import Context
 from test.helpers import needs_devices
 
@@ -110,6 +110,81 @@ class TestOptim(unittest.TestCase):
     opt.step()
     self.assertEqual(t.device, ds)
     self.assertEqual(opt.m[0].device, "CPU")
+
+class TestClipGradNorm(unittest.TestCase):
+  def setUp(self): self.enterContext(Context(TRAINING=1))
+
+  def _build(self):
+    # 2x2 weight [[3,0],[0,4]], length-2 vector [2,-2], and a standalone 5
+    # that is in the loss but never given to the optimizer.
+    W = Tensor([[3.0, 0.0], [0.0, 4.0]])
+    x = Tensor([2.0, -2.0])
+    s = Tensor([5.0])
+    opt = SGD([W, x], lr=0.1)
+    opt.zero_grad()
+    ((W * W).sum() + (x * x).sum() + (s * s).sum()).backward()
+    return W, x, s, opt
+
+  def test_no_clip_path_unchanged(self):
+    W, x, s, opt = self._build()
+    np.testing.assert_allclose(Tensor.cat(W.grad.flatten(), x.grad.flatten()).square().sum().sqrt().item(),
+                               11.489125, rtol=1e-6)
+    np.testing.assert_allclose(s.grad.item(), 10.0)
+    opt.step()
+    np.testing.assert_allclose(W.numpy(), [[2.4, 0.0], [0.0, 3.2]], rtol=1e-6)
+    np.testing.assert_allclose(x.numpy(), [1.6, -1.6], rtol=1e-6)
+    np.testing.assert_allclose(s.numpy(), 5.0)  # never updated
+
+  def test_clip_shrinks_global_norm_before_step(self):
+    W, x, s, opt = self._build()
+    total = clip_grad_norm([W, x], 5.0).item()
+    # after backward + clip, before any weight move, the participating norm is 5
+    np.testing.assert_allclose(total, 5.0, atol=1e-5)
+    np.testing.assert_allclose(Tensor.cat(W.grad.flatten(), x.grad.flatten()).square().sum().sqrt().item(),
+                               5.0, atol=1e-5)
+    # the standalone 5 does not take part and is not rescaled
+    np.testing.assert_allclose(s.grad.item(), 10.0)
+    # zero cells stay exactly zero, negative entries keep their sign
+    self.assertEqual(W.grad.numpy()[0, 1], 0.0)
+    self.assertEqual(W.grad.numpy()[1, 0], 0.0)
+    self.assertLess(x.grad.numpy()[1], 0.0)
+    opt.step()
+    np.testing.assert_allclose(W.numpy(), [[2.738883, 0.0], [0.0, 3.651845]], atol=1e-6)
+    np.testing.assert_allclose(x.numpy(), [1.825922, -1.825922], atol=1e-6)
+
+  def test_clipping_twice_is_idempotent(self):
+    W, x, s, opt = self._build()
+    clip_grad_norm([W, x], 5.0)
+    wg, xg = W.grad.numpy().copy(), x.grad.numpy().copy()
+    total = clip_grad_norm([W, x], 5.0).item()
+    np.testing.assert_allclose(total, 5.0, atol=1e-5)
+    np.testing.assert_allclose(W.grad.numpy(), wg)
+    np.testing.assert_allclose(x.grad.numpy(), xg)
+
+  def test_loose_cap_is_noop(self):
+    W, x, s, opt = self._build()
+    wg, xg = W.grad.numpy().copy(), x.grad.numpy().copy()
+    total = clip_grad_norm([W, x], 100.0).item()
+    np.testing.assert_allclose(total, 11.489125, rtol=1e-6)
+    np.testing.assert_allclose(W.grad.numpy(), wg)
+    np.testing.assert_allclose(x.grad.numpy(), xg)
+
+  def test_matches_torch_clip_grad_norm(self):
+    W = Tensor([[3.0, 0.0], [0.0, 4.0]])
+    x = Tensor([2.0, -2.0])
+    ((W * W).sum() + (x * x).sum()).backward()
+    tW = torch.tensor([[3.0, 0.0], [0.0, 4.0]], requires_grad=True)
+    tx = torch.tensor([2.0, -2.0], requires_grad=True)
+    (tW.square().sum() + tx.square().sum()).backward()
+    torch.nn.utils.clip_grad_norm_([tW, tx], 5.0)
+    total = clip_grad_norm([W, x], 5.0)
+    np.testing.assert_allclose(total.item(), 5.0, atol=1e-5)  # post-clip norm
+    wg: Tensor|None = W.grad
+    xg: Tensor|None = x.grad
+    assert wg is not None
+    assert xg is not None
+    np.testing.assert_allclose(wg.numpy(), tW.grad.numpy(), atol=1e-6)  # type: ignore[union-attr]
+    np.testing.assert_allclose(xg.numpy(), tx.grad.numpy(), atol=1e-6)  # type: ignore[union-attr]
 
 if __name__ == '__main__':
   unittest.main()

@@ -4,6 +4,26 @@ from tinygrad.helpers import dedup, flatten, getenv, unwrap, FUSE_OPTIM, TRAININ
 from tinygrad.tensor import Tensor
 from tinygrad.dtype import dtypes, least_upper_dtype, to_dtype
 
+def clip_grad_norm(params: list[Tensor], max_norm: float) -> Tensor:
+  """
+  Clips the global L2 norm of the gradients of the given params to `max_norm`.
+
+  The total norm is computed over all gradients concatenated into one vector.
+  When it exceeds `max_norm`, every gradient is rescaled in place by the same
+  coefficient `max_norm / total_norm`; otherwise gradients are left untouched.
+  Params without a gradient are skipped. Only the params passed in participate
+  in the norm, so params excluded from this list (e.g. ones not handed to the
+  optimizer) keep their gradient untouched.
+
+  Returns the total gradient norm after clipping (i.e. at most `max_norm`).
+  """
+  grads = [unwrap(t.grad) for t in params if t.grad is not None]
+  if not grads: return Tensor.zeros((), device=params[0].device)
+  total_norm = Tensor.cat(*[g.flatten() for g in grads], dim=0).square().sum().sqrt()
+  clip_coef = (total_norm > max_norm).where(max_norm / (total_norm + 1e-6), 1.0)
+  for g in grads: g.assign(g.detach() * clip_coef)
+  return total_norm * clip_coef
+
 class Optimizer:
   """
   Base class for all optimizers.

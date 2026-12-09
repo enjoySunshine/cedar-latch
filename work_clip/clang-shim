@@ -1,0 +1,20 @@
+#!/bin/bash
+# Minimal clang->gcc shim for tinygrad CPU backend in this sandbox.
+# gcc cannot write an object to stdout, so "-o -" is redirected to a temp file.
+args=()
+expect_out=0
+for a in "$@"; do
+  if [ "$expect_out" = 1 ]; then expect_out=0; continue; fi  # skip the "-" after -o
+  case "$a" in
+    --target=*|-ffreestanding|-fno-math-errno|-nostdlib|-fno-ident) ;;
+    -o) expect_out=1 ;;
+    -) args+=("/dev/stdin") ;;
+    *) args+=("$a") ;;
+  esac
+done
+tmp=$(mktemp --suffix=.o)
+gcc "${args[@]}" -o "$tmp"
+rc=$?
+[ $rc -eq 0 ] && cat "$tmp"
+rm -f "$tmp"
+exit $rc
